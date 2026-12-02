@@ -1,11 +1,23 @@
 # Changelog
 
-## UNRELEASED
+## 0.13.2 — 2026-11-30
 
-- **Fix: identify bridge subprocesses** — Set `CLAUDE_CODE_ENTRYPOINT=pi-claude-bridge` instead of inheriting the host's identity or the Agent SDK default.
-- **Fix: pi's whole system prompt reaches Claude Code** — The bridge appends pi's prompt to Claude Code's preset as pi renders it (tools, rules, docs and context files included) instead of selected parts. The prompt-capture lookup that failed turns it couldn't match is removed. Set `provider.systemPromptPreset: false` to send pi's prompt alone, without Claude Code's preset.
+- **Fix: no multi-second delay before each query on Linux (#287)** — To work around an issue in the upstream Agent SDK, the bridge now finds Claude Code's bundled binary itself and memoizes it. Thanks @MiguezPablo.
+- **Fix: prevent hangs and missing history in rebuilt sessions (#297)** — Stale Claude Code checkpoints no longer hide the new prompt or recent messages. Thanks @Kiraibens.
+- **Fix: extensions can call claude-bridge models directly through pi-ai (#268)** — Tools like `session_query` that call pi-ai's `complete()` no longer fail with `No API provider registered for api: claude-bridge`. These one-shot calls run in their own Claude Code process and leave the conversation's session alone; calls with tools or history are not supported. Thanks @james-tindal.
+- **Fix: one-off calls report token usage and use your Claude Code auth settings** — Compaction and branch summaries and direct pi-ai calls no longer report zero tokens and cost, and now read `~/.claude/settings.json` like normal turns (auth via `env`/`apiKeyHelper`, model routing) while running in Claude Code's safe mode, without your skills, plugins, hooks or slash commands. A call cancelled before it starts no longer launches Claude Code.
+
+## 0.13.1 — 2026-11-27
+
+- **Fix: preserve parent UI when headless subagents start (#292)** — Rate-limit warnings and other bridge notices still reach the parent session. Thanks @leierx.
+- **Fix: rate-limit headers carry utilization for overage and warning-only events (#275)** — When Claude Code's event has no per-window table, its own window's utilization and reset fill the `anthropic-ratelimit-unified-*` headers. Thanks @Ribelio.
+- **Fix: tool call arguments now stream as deltas arrive (#294)** — Partial tool call JSON is parsed incrementally instead of waiting for a complete JSON object, so pi tool renderers show paths, commands and previews while streaming. Thanks @dandjo.
+- **Fix: no stray `"No response requested."` reply when resuming after a tool result (#274)** — Applies to the bundled Claude Code after mid-turn compaction or restart. Thanks @steve-wecompare, @ricardofelixb, @georgeharker and @alfred-marketingagranel.
+
+## 0.13.0 — 2026-11-16
+
+- **Add: new system prompt handling including option to suppress Claude Code system prompt (#112, #185)** — The bridge appends pi's prompt to Claude Code's preset as pi renders it (tools, rules, docs and context files included) instead of just selected parts. Set `provider.systemPromptPreset: false` to send pi's prompt alone, without Claude Code's preset. These changes simplify the code and remove a whole category of bugs: #71, #72, #153, #158, #178, #247, #249. Thanks @iamhucong and @jmtoepperwien. 
 - **Fix: tool calls rejected by Claude Code no longer hang the turn (#218)** — We now fail the turn if a tool call is rejected (e.g. because Claude Code permission hook blocked). Running tools are not canceled or undone. Unknown and wrong-case tool names are intentionally ignored so CC can retry itself. If CC sends invalid arguments it can now require a new user prompt to continue. Thanks @sonSunnoi.
-- **Fix: Claude 5 progress updates show as text, not reasoning (issue #211)** — They arrive as signed `thinking` blocks, so pi showed them as reasoning. The bridge now reads the `narration` tag in the signature, as Claude Code does.
 - **Add: Claude Mythos 5.2 and 5.1 with 1M context (#259)** — pi-ai doesn't list these access-gated models, so the bridge now adds them, cloned from the Fable releases they shipped beside. Measured at 1M on Max. Listed last in `/model`; requests fail on accounts without Mythos access. Thanks @borski.
 
 ## 0.12.0 — 2026-11-10

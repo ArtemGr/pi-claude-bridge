@@ -53,9 +53,25 @@ function cycles(messages) {
  *  served by a model other than the one requested. */
 async function replay(name, { cycle, provider = model.provider, id = model.id } = {}) {
 	const events = [];
+	const toolCallSnapshots = [];
 	const c = new QueryContext();
 	const turnModel = { ...model, provider, id };
-	c.currentPiStream = { push: (e) => events.push(e), end: () => events.push({ type: "end" }) };
+	c.currentPiStream = {
+		push: (e) => {
+			events.push(e);
+			if (e.type.startsWith("toolcall_")) {
+				const block = e.partial.content[e.contentIndex];
+				toolCallSnapshots.push({
+					type: e.type,
+					id: block?.id,
+					delta: e.delta,
+					arguments: structuredClone(block?.arguments),
+					hasPartialJson: block != null && "partialJson" in block,
+				});
+			}
+		},
+		end: () => events.push({ type: "end" }),
+	};
 	c.resetTurnState(turnModel);
 	// The map the provider path builds from the served tool list: SDK name → pi name.
 	const customToolNameToPi = new Map([["mcp__custom-tools__read", "read"]]);
@@ -63,7 +79,7 @@ async function replay(name, { cycle, provider = model.provider, id = model.id } 
 	const messages = cycle === undefined ? fixture(name) : cycles(fixture(name))[cycle];
 	async function* stream() { for (const m of messages) yield m; }
 	const { capturedSessionId } = await __test.consumeQuery(stream(), customToolNameToPi, turnModel, () => false, c);
-	return { events, ctx: c, messages, capturedSessionId };
+	return { events, toolCallSnapshots, ctx: c, messages, capturedSessionId };
 }
 
 const blocks = (ctx, type) => ctx.turnOutput.content.filter((b) => b.type === type);
@@ -146,11 +162,28 @@ describe("replaying a recorded single-tool turn", () => {
 		assert.equal(ctx.turnSawToolCall, true);
 		assert.deepEqual(ctx.turnToolCallIds, [calls[0].id]);
 	});
+
+	it("parses partial tool arguments as input_json_delta frames arrive (#294)", async () => {
+		const { toolCallSnapshots, ctx } = await replay("single-tool");
+		const deltas = toolCallSnapshots.filter((s) => s.type === "toolcall_delta");
+
+		assert.deepEqual(
+			deltas.map((s) => [s.delta, s.arguments]),
+			[
+				["", {}],
+				['{"path"', {}],
+				[': "one.', { path: "one." }],
+				['txt"}', { path: "one.txt" }],
+			],
+		);
+		assert.ok(toolCallSnapshots.every((s) => !s.hasPartialJson), "raw partialJson must not leak onto toolCall blocks");
+		assert.equal(ctx.turnToolArgStreams.size, 0, "parser state is released at content_block_stop");
+	});
 });
 
 describe("replaying a recorded parallel-tool turn", () => {
 	it("keeps every parallel call, in emission order", async () => {
-		const { ctx } = await replay("parallel-tools");
+		const { ctx, toolCallSnapshots } = await replay("parallel-tools");
 
 		const calls = blocks(ctx, "toolCall");
 		assert.ok(calls.length >= 2, `expected a parallel batch, got ${calls.length}`);
@@ -159,6 +192,14 @@ describe("replaying a recorded parallel-tool turn", () => {
 		for (const call of calls) assert.equal(call.name, "read");
 		// The recording splits each call's input across several input_json_delta frames.
 		assert.deepEqual(calls.map((c) => c.arguments), [{ path: "one.txt" }, { path: "two.txt" }, { path: "three.txt" }]);
+		const partialPaths = calls.map((call) =>
+			toolCallSnapshots.filter((s) => s.type === "toolcall_delta" && s.id === call.id).map((s) => s.arguments.path));
+		assert.deepEqual(partialPaths, [
+			[undefined, undefined, "one.", "one.txt"],
+			[undefined, undefined, "two.", "two.txt"],
+			[undefined, undefined, "thre", "three.txt"],
+		]);
+		assert.equal(ctx.turnToolArgStreams.size, 0);
 	});
 });
 
