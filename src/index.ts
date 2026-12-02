@@ -60,6 +60,27 @@ function messageShape(message: { role: string; content?: unknown } | undefined):
 		: typeof message.content === "string" ? `string:${message.content.length}` : typeof message.content;
 	return { role: message.role, content, provider: (message as any).provider ?? null };
 }
+/** Characters of a provider call's inputs as pi passed them: the prompt, the tool definitions as JSON, and the
+ *  messages' text, thinking and tool calls (name and JSON arguments), with images counted apart, because their
+ *  tokens don't follow characters. Logged so that a usage row can be set against what pi sent. */
+function inputChars(context: Context): { prompt: number; tools: number; messages: number; images: number } {
+	let messages = 0, images = 0;
+	for (const m of context.messages) {
+		const content = (m as { content?: unknown }).content;
+		if (typeof content === "string") messages += content.length;
+		else if (Array.isArray(content)) {
+			for (const b of content as any[]) {
+				if (b.type === "image") images++;
+				else if (b.type === "toolCall") messages += b.name.length + JSON.stringify(b.arguments ?? {}).length;
+				else messages += (b.text ?? b.thinking ?? "").length;
+			}
+		}
+	}
+	return {
+		prompt: context.systemPrompt?.length ?? 0, tools: context.tools ? JSON.stringify(context.tools).length : 0,
+		messages, images,
+	};
+}
 // Created 0600 (mode applies on creation only), because /dev/shm is world-readable and rows carry session ids and cwds.
 function usageTrace(kind: string, fields: Record<string, unknown>): void {
 	try { appendFileSync(USAGE_TRACE_PATH, `${JSON.stringify({ t: new Date().toISOString(), kind, ...fields })}\n`, { mode: 0o600 }); }
@@ -2189,7 +2210,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	{
 		const live = nonSystemMessages(context.messages);
 		usageTrace("provider-call", {
-			piSessionId: options?.sessionId ?? null, msgs: live.length, lastMsgRole, activeContexts: activeQueryContexts.size,
+			piSessionId: options?.sessionId ?? null, msgs: live.length, chars: inputChars(context), lastMsgRole,
+			activeContexts: activeQueryContexts.size,
 			results: allResults.map((r) => r.toolCallId), resultQuery: resultCtx ? usageQueryId(resultCtx) : null,
 			historyStale: resultCtx?.historyStale ?? null, divergence: divergence ?? null,
 			recorded: resultCtx?.recording.recorded.digests.length ?? null,
