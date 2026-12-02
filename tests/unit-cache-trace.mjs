@@ -114,7 +114,8 @@ describe("cache trace", () => {
 	it("records nothing and leaves the child env alone when disabled", async () => {
 		const exitListeners = process.listenerCount("exit");
 		await parkThenContinue("pi-off");
-		assert.equal(trace.traceId("call"), undefined);
+		// Ids exist without a run too, because the always-on log links its rows by them.
+		assert.match(trace.traceId("call"), /^call-[0-9a-f]{6}-\d+$/);
 		assert.equal(spawned[0].env.ANTHROPIC_BASE_URL, process.env.ANTHROPIC_BASE_URL);
 		assert.equal(process.listenerCount("exit"), exitListeners);
 		assert.deepEqual(readdirSync(traceDir), []);

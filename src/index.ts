@@ -35,57 +35,12 @@ import { nonSystemMessages, toBridgeContext } from "./transcript.js";
 import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCwdFor, summarySessionFor } from "./session-cwd.js";
 import { ensureMinCacheWrite, updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
-import { BRIDGE_VERSION, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId, traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict } from "./cache-trace.js";
+import {
+	BRIDGE_VERSION, inputChars, messageShape, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId,
+	traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict,
+} from "./cache-trace.js";
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 
-// Local tracing for the cache-rewrite / misreported-usage investigation: always on, because a
-// quota-capped window leaves too few turns to rerun with env flags. CLAUDE_BRIDGE_USAGE_TRACE overrides the path.
-// One file per uid, because the first user to write creates it 0644, so another user's appends would fail.
-const USAGE_TRACE_PATH = process.env.CLAUDE_BRIDGE_USAGE_TRACE
-	?? `/dev/shm/bridge-trace${process.getuid ? `-${process.getuid()}` : ""}.log`;
-const usageQueryIds = new WeakMap<object, string>();
-let usageSeq = 0;
-/** A per-query id for usageTrace; traceQueryId is undefined unless CLAUDE_BRIDGE_TRACE_DIR is set. */
-function usageQueryId(c: object): string {
-	let id = usageQueryIds.get(c);
-	if (!id) usageQueryIds.set(c, id = `q${++usageSeq}`);
-	return id;
-}
-/** Role and block shapes of a message, enough to see what changed without logging its text. */
-function messageShape(message: { role: string; content?: unknown } | undefined): unknown {
-	if (!message) return null;
-	const content = Array.isArray(message.content)
-		? message.content.map((b: any) => `${b.type}:${(b.text ?? b.thinking ?? b.data ?? JSON.stringify(b.arguments ?? "")).length}`
-			+ (b.type === "thinking" ? `:sig${(b.thinkingSignature ?? "").length}` : "") + (b.id ? `:${b.id}` : ""))
-		: typeof message.content === "string" ? `string:${message.content.length}` : typeof message.content;
-	return { role: message.role, content, provider: (message as any).provider ?? null };
-}
-/** Characters of a provider call's inputs as pi passed them: the prompt, the tool definitions as JSON, and the
- *  messages' text, thinking and tool calls (name and JSON arguments), with images counted apart, because their
- *  tokens don't follow characters. Logged so that a usage row can be set against what pi sent. */
-function inputChars(context: Context): { prompt: number; tools: number; messages: number; images: number } {
-	let messages = 0, images = 0;
-	for (const m of context.messages) {
-		const content = (m as { content?: unknown }).content;
-		if (typeof content === "string") messages += content.length;
-		else if (Array.isArray(content)) {
-			for (const b of content as any[]) {
-				if (b.type === "image") images++;
-				else if (b.type === "toolCall") messages += b.name.length + JSON.stringify(b.arguments ?? {}).length;
-				else messages += (b.text ?? b.thinking ?? "").length;
-			}
-		}
-	}
-	return {
-		prompt: context.systemPrompt?.length ?? 0, tools: context.tools ? JSON.stringify(context.tools).length : 0,
-		messages, images,
-	};
-}
-// Created 0600 (mode applies on creation only), because /dev/shm is world-readable and rows carry session ids and cwds.
-function usageTrace(kind: string, fields: Record<string, unknown>): void {
-	try { appendFileSync(USAGE_TRACE_PATH, `${JSON.stringify({ t: new Date().toISOString(), kind, ...fields })}\n`, { mode: 0o600 }); }
-	catch (error) { debug(`usageTrace: append failed:`, error); }
-}
 /** The 5m/1h split shows which TTL each cache write is billed at (a 1h write costs 2x input, a 5m write 1.25x). */
 function cacheWriteSplit(usage: unknown): { write5m: number | null; write1h: number | null } {
 	const split = (usage as any)?.cache_creation as
@@ -177,7 +132,7 @@ function rateLimitTrace(info: unknown, fields: Record<string, unknown>): void {
 /** Records what the SDK actually launched, so a wrapper set as provider.pathToClaudeCodeExecutable shows up in
  *  the trace. Only the first argument is kept, because later ones can carry prompts. */
 function spawnTrace(fields: Record<string, unknown>): (options: SpawnOptions, pid: number | undefined) => void {
-	return (options, pid) => usageTrace("spawn", {
+	return (options, pid) => traceEvent("spawn", {
 		...fields, command: options.command, arg0: options.args[0] ?? null, argc: options.args.length, pid: pid ?? null,
 	});
 }
@@ -308,7 +263,7 @@ const markRebuildHooks: Set<MarkRebuildHook> =
  *  is never null from an event handler (each pi session has its own runner);
  *  a null one marks nothing, since an unattributed caller has no mirror. */
 function markRebuildForSession(piSession: string | null, event: string): void {
-	usageTrace("mark-rebuild", { piSession, event, hasState: piSession != null && sharedSessions.has(piSession) });
+	traceEvent("mark-rebuild", { piSession, event, hasState: piSession != null && sharedSessions.has(piSession) });
 	// The rewriting session's own mirror: the rewrite changed the history it was
 	// built from, so its next sync must REBUILD rather than REUSE. Every other
 	// session's mirror stays untouched — its conversation was never rewritten.
@@ -820,18 +775,13 @@ function syncSharedSession(
 		: state.model !== modelId ? "model-changed" : promptChanged ? "prompt-changed" : cwdChanged ? "cwd-changed"
 		: row === 4 ? "equal-digests" : state.dirtyTail && compared.equal ? "dirty-tail" : "history-difference";
 	const decision = (path: string, after: string) => {
-		usageTrace("sync-decision", {
-			piSessionId: piSessionId ?? null, row, path, reason, commonPrefix: compared.commonPrefix, cutCount: compared.cutCount,
-			priors: priors.length, recorded: state?.digests.length ?? null, dirtyTail: Boolean(state?.dirtyTail), missingFile,
-			stateModel: state?.model ?? null, modelId, promptChanged, cwdChanged, ccSessionBefore: before?.ccSessionId ?? null,
-			ccSessionAfter: after,
-			firstDiff: compared.commonPrefix < priors.length ? messageShape(priors[compared.commonPrefix]) : null,
-		});
 		traceStrict("decision", {
 			callId: traceCallId, piSessionId: piSessionId ?? null, row, path, reason,
 			commonPrefix: compared.commonPrefix, cutCount: compared.cutCount,
 			ccSessionBefore: before?.ccSessionId ?? null, ccSessionAfter: after, priors: priors.length,
 			dirtyTail: Boolean(state?.dirtyTail), missingFile, cwdChanged, cwd, mirrorCwd: before?.cwd ?? null,
+			recorded: state?.digests.length ?? null, stateModel: state?.model ?? null, modelId, promptChanged,
+			firstDiff: compared.commonPrefix < priors.length ? messageShape(priors[compared.commonPrefix]) : null,
 		});
 		debug(`syncResult: path=${path} sessionId=${after} from=${before?.ccSessionId ?? "none"} priors=${priors.length} commonPrefix=${compared.commonPrefix} cutCount=${compared.cutCount} row=${row} ${sessionTag(piSessionId)}`);
 	};
@@ -1129,7 +1079,7 @@ function sessionTag(piSessionId: string | null | undefined): string {
 function recordUsage(output: AssistantMessage, usage: SdkUsage, model: Model<any>, piSessionId: string | null,
 	source = "?", apiMessageId: string | undefined = undefined, queryId: string | undefined = undefined,
 	c: QueryContext | undefined = undefined): void {
-	usageTrace("usage", {
+	traceEvent("usage", {
 		source, apiMessageId: apiMessageId ?? null, queryId: queryId ?? null, piSessionId,
 		...cacheWriteSplit(usage), raw: usage,
 	});
@@ -1443,7 +1393,7 @@ function processStreamEvent(
 		c.turnStreamBlockStart = c.turnBlocks.length;
 		if (event.message?.usage) {
 			recordUsage(c.turnOutput, event.message.usage, model, c.piSessionId,
-				"message_start", event.message?.id, usageQueryId(c), c);
+				"message_start", event.message?.id, c.traceQueryId, c);
 		}
 		return;
 	}
@@ -1548,7 +1498,7 @@ function processStreamEvent(
 		c.turnOutput.stopReason = mapStopReason(event.delta?.stop_reason);
 		if (event.usage) {
 			recordUsage(c.turnOutput, event.usage, model, c.piSessionId,
-				"message_delta", c.turnStreamMessageId, usageQueryId(c), c);
+				"message_delta", c.turnStreamMessageId, c.traceQueryId, c);
 		}
 		return;
 	}
@@ -1655,7 +1605,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 		}
 		if (assistantMsg.usage && c.turnOutput) {
 			recordUsage(c.turnOutput, assistantMsg.usage, model, c.piSessionId,
-				"synthetic", assistantMsg.id, usageQueryId(c), c);
+				"synthetic", assistantMsg.id, c.traceQueryId, c);
 		}
 		return;
 	}
@@ -1712,7 +1662,7 @@ function processAssistantMessage(message: SDKMessage, model: Model<any>, customT
 	}
 	if (assistantMsg.usage && c.turnOutput) {
 		recordUsage(c.turnOutput, assistantMsg.usage, model, c.piSessionId,
-			"assistant-fallback", assistantMsg.id, usageQueryId(c), c);
+			"assistant-fallback", assistantMsg.id, c.traceQueryId, c);
 	}
 
 	// End the stream on tool_use, same as processStreamEvent's message_stop handler.
@@ -1899,7 +1849,7 @@ async function consumeQuery(
 		) ? "Claude bridge compact fork attempted a tool call despite NO_TOOLS" : undefined;
 		const abortReason = detectFallbackOrRefusal(message, model) ?? compactToolAbort;
 		if (abortReason !== undefined) {
-			const qid = usageQueryId(queryCtx);
+			const qid = traceQueryId;
 			if (queryCtx.turnOutput) {
 				if (message.type === "stream_event") {
 					const ev = (message as any).event;
@@ -1917,7 +1867,7 @@ async function consumeQuery(
 				}
 			}
 			preserveTurnWritesOnFailure(queryCtx, model);
-			usageTrace("fallback-abort", {
+			traceEvent("fallback-abort", {
 				queryId: qid, piSessionId: queryCtx.piSessionId, reason: abortReason,
 			});
 			piUI?.notify(abortReason, "warning");
@@ -1933,12 +1883,11 @@ async function consumeQuery(
 		let resultError: string | undefined;
 		if (message.type === "result") {
 			queryCtx.sawResult = true;
-			usageTrace("query-result", {
-				queryId: usageQueryId(queryCtx), subtype: message.subtype, isError: (message as any).is_error ?? null,
+			traceEvent("query-result", {
+				queryId: traceQueryId, subtype: message.subtype, isError: (message as any).is_error ?? null,
 				ccSession: message.session_id, numTurns: (message as any).num_turns ?? null, usage: (message as any).usage ?? null,
 				modelUsage: (message as any).modelUsage ?? null,
 			});
-			traceEvent("query-result", { queryId: traceQueryId, subtype: message.subtype, isError: (message as any).is_error ?? null, ccSession: message.session_id, numTurns: (message as any).num_turns ?? null, usage: (message as any).usage ?? null });
 			logServedContextWindow("result", message, model);
 			resultError = resultErrorText(message);
 			// A result ends a turn, not necessarily the query: steers not yet replayed
@@ -1947,7 +1896,7 @@ async function consumeQuery(
 			if (resultError !== undefined) {
 				if (queryCtx.turnOutput && queryCtx.turnOutput.usage.totalTokens === 0 && (message as any).usage) {
 					recordUsage(queryCtx.turnOutput, (message as any).usage, model,
-						queryCtx.piSessionId, "result-error", undefined, usageQueryId(queryCtx), queryCtx);
+						queryCtx.piSessionId, "result-error", undefined, traceQueryId, queryCtx);
 				}
 				// Consume the rejection alongside the failure it caused, so a later
 				// unrelated failure on this query doesn't inherit the label.
@@ -1973,7 +1922,7 @@ async function consumeQuery(
 		if (message.type === "rate_limit_event") {
 			const info = (message as any).rate_limit_info;
 			debug("consumeQuery: rate_limit_event", JSON.stringify(info).slice(0, 300));
-			rateLimitTrace(info, { queryId: usageQueryId(queryCtx), piSessionId: queryCtx.piSessionId });
+			rateLimitTrace(info, { queryId: traceQueryId ?? null, piSessionId: queryCtx.piSessionId });
 			if (info) queryCtx.heldRateLimit = info;
 			await reportHeldRateLimit(queryCtx, model);
 			if (wasAborted() || queryCtx.discarded) break;
@@ -2173,7 +2122,7 @@ const CONTINUE_AFTER_RESUME_PROMPT =
  *  history — so the turn continues instead of ending here. Nothing is lost by
  *  killing the subprocess: pi owns the only copy of the conversation that counts. */
 function discardRewrittenQuery(c: QueryContext): void {
-	usageTrace("discard", { queryId: usageQueryId(c), historyStale: c.historyStale, piSessionId: c.piSessionId });
+	traceEvent("discard", { queryId: c.traceQueryId ?? null, historyStale: c.historyStale, piSessionId: c.piSessionId });
 	// A failed commit reaches the caller, but never leaves the query parked.
 	try { c.commitRecording?.(true); }
 	finally { dropParkedQuery(c); }
@@ -2268,10 +2217,10 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 	const rewrittenUnderQuery = Boolean(resultCtx && (resultCtx.historyStale || divergence !== undefined));
 	{
 		const live = nonSystemMessages(context.messages);
-		usageTrace("provider-call", {
-			piSessionId: options?.sessionId ?? null, msgs: live.length, chars: inputChars(context), lastMsgRole,
-			activeContexts: activeQueryContexts.size,
-			results: allResults.map((r) => r.toolCallId), resultQuery: resultCtx ? usageQueryId(resultCtx) : null,
+		traceEvent("provider-call", {
+			callId: traceCallId, piSessionId: options?.sessionId ?? null, msgs: live.length, chars: inputChars(context),
+			lastMsgRole, activeContexts: activeQueryContexts.size,
+			results: allResults.map((r) => r.toolCallId), resultQuery: resultCtx?.traceQueryId ?? null,
 			historyStale: resultCtx?.historyStale ?? null, divergence: divergence ?? null,
 			recorded: resultCtx?.recording.recorded.digests.length ?? null,
 			divergedLive: typeof divergence === "number" ? messageShape(live[divergence]) : null,
@@ -2427,8 +2376,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (state.model !== cliModel) throw new Error(`session model changed (${state.model} -> ${cliModel})`);
 			if (state.promptDigest !== promptDigest) throw new Error("system prompt changed");
 			const targetSessionId = randomUUID();
-			usageTrace("sync-decision", {
-				piSessionId, row: 4, path: "compact-fork", reason: "compact-fork",
+			traceStrict("decision", {
+				callId: traceCallId, piSessionId, row: 4, path: "compact-fork", reason: "compact-fork",
 				ccSessionBefore: state.ccSessionId, ccSessionAfter: targetSessionId,
 				recorded: state.digests.length, stateModel: state.model, modelId: cliModel,
 			});
@@ -2511,16 +2460,6 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// also autocompact would double-flush the prompt cache and races pi's
 		// threshold with CC's, including CC's anti-thrashing guard (issue #8).
 		// Manual /compact in CC still works (we never invoke it).
-		usageTrace("query-start", {
-			queryId: usageQueryId(queryCtx), piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
-			target: syncResult.targetSessionId, created: syncResult.created, forkAt: syncResult.forkAt ?? null, model: cliModel,
-			effort: effort ?? null, msgs: context.messages.length, historyRewritten, unparkedToolResult,
-			promptDigest: promptDigest.slice(0, 12), promptChars: systemPromptText?.length ?? 0,
-			tools: createHash("sha256").update(JSON.stringify(mcpTools.map((t) => [t.name, t.description, t.parameters])))
-				.digest("hex").slice(0, 12),
-			builtinTools: providerSettings.builtinTools ?? [],
-			prompt: promptText.slice(0, 80),
-		});
 		const baseEnv = ccChildEnv({
 			...options?.env,
 			CLAUDE_CODE_RESUME_INTERRUPTED_TURN: inlinePromptUuid ? "1" : "",
@@ -2532,10 +2471,17 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			kind: "provider", callId: traceCallId, piSessionId, reentrant: isReentrant, resume: resumeSessionId ?? null,
 			model: cliModel, effort: effort ?? null, servedToolNames: Object.fromEntries(customToolNameToSdk), mcpTools: mcpTools.map((t) => t.name),
 			signal: traceSignalId(options?.signal), digests: { systemPrompt: systemPromptText }, systemPromptPreset: providerSettings.systemPromptPreset ?? null,
+			target: syncResult.targetSessionId, created: syncResult.created, forkAt: syncResult.forkAt ?? null,
+			msgs: context.messages.length, historyRewritten, unparkedToolResult,
+			promptDigest: promptDigest.slice(0, 12), promptChars: systemPromptText?.length ?? 0,
+			tools: createHash("sha256").update(JSON.stringify(mcpTools.map((t) => [t.name, t.description, t.parameters])))
+				.digest("hex").slice(0, 12),
+			builtinTools: providerSettings.builtinTools ?? [],
+			prompt: promptText.slice(0, 80),
 		}, inlinePromptUuid ? { ...baseEnv, CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS: "0" } : baseEnv);
 		const cliDebug = makeCliDebugOptions("provider");
 		const childProcess = new QueryProcess(
-			cliDebug.stderr, spawnTrace({ source: "provider", queryId: usageQueryId(queryCtx), piSessionId }));
+			cliDebug.stderr, spawnTrace({ source: "provider", queryId: traceQueryId, piSessionId }));
 		const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
 			cwd,
 			env: childEnv,
@@ -2619,8 +2565,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 			if (compactFork) return;
 			// Costs the next turn a prefix-write; diag/audit-cache.mjs fails on it.
 			if (!dirty && (recording.hasGaps || (syncResult.created && !recording.hasProgress))) debug(`recording: clean end left messages unrecorded ${sessionTag(piSessionId)}`);
-			usageTrace("commit", {
-				queryId: usageQueryId(queryCtx), piSessionId, dirty, created: syncResult.created, target: syncResult.targetSessionId,
+			traceEvent("commit", {
+				queryId: traceQueryId, piSessionId, dirty, created: syncResult.created, target: syncResult.targetSessionId,
 				hasProgress: recording.hasProgress, hasGaps: recording.hasGaps, recorded: recording.recorded.digests.length,
 				stateReplaced: piSessionId != null && sessionStateFor(piSessionId) !== expectedState,
 			});
@@ -2757,8 +2703,8 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 				try { await persistRecording(); }
 				finally {
 					if (compactFork || (syncResult.created && !recording.hasProgress)) {
-						usageTrace("delete-session", {
-							queryId: usageQueryId(queryCtx), piSessionId, target: syncResult.targetSessionId, compactFork,
+						traceEvent("delete-session", {
+							queryId: traceQueryId, piSessionId, target: syncResult.targetSessionId, compactFork,
 						});
 						deleteSession(syncResult.targetSessionId, cwd, process.env.CLAUDE_CONFIG_DIR);
 					}

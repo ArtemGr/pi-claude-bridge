@@ -1,5 +1,12 @@
-// Opt-in recorder for diagnosing prompt-cache failures. Private: no extension
-// event, no settings entry, no effect unless the environment asks for it.
+// Recorder for diagnosing prompt-cache failures. Private: no extension event, no settings entry.
+//
+// Always on: every traceEvent/traceStrict/traceQueryStart row also goes to one line-per-event log, because a
+// quota-capped plan window leaves too few turns to rerun with env flags. It holds routing, sync decisions, usage
+// and the query lifecycle, without digests or artifacts.
+//
+//   CLAUDE_BRIDGE_USAGE_TRACE=<file>  the log (default /dev/shm/bridge-trace-<uid>.log)
+//
+// Opt-in, the run below records more, with no effect unless the environment asks for it:
 //
 //   CLAUDE_BRIDGE_TRACE_DIR=<dir>    record to <dir>/run-<time>-<pid>/
 //   CLAUDE_BRIDGE_TRACE_RAW=1        also keep the provider inputs themselves as
@@ -10,8 +17,8 @@
 // A run directory holds manifest.json, events.jsonl (provider inputs, routing,
 // session decisions, query lifecycle, all linked by ids), artifacts/ (raw mode
 // only, named by digest) and snapshots/ (raw mode only: Claude Code session
-// files copied before the bridge deletes or abandons them). Disabled, every export returns at its first line:
-// no hashing, files, listeners or retained messages.
+// files copied before the bridge deletes or abandons them). Disabled, the run costs no hashing, files, listeners
+// or retained messages: the exports write only the log row.
 //
 // Recorder I/O failure: before a query starts or a session file is replaced,
 // traceAssertReady/traceStrict/traceQueryStart throw, so that operation never
@@ -28,6 +35,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFile
 import { createRequire } from "node:module";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { debug } from "./debug.js";
 
 interface TraceRun {
 	dir: string;
@@ -37,7 +45,6 @@ interface TraceRun {
 	maxRunBytes: number;
 	artifactBytes: number;
 	seq: number;
-	ids: number;
 	incomplete: string | null;
 	signals: WeakMap<AbortSignal, string>;
 	manifest: Record<string, unknown>;
@@ -48,6 +55,66 @@ interface TraceRun {
 const RUN_KEY = Symbol.for("claude-bridge:cacheTrace");
 /** Which module instance wrote a record. */
 const INSTANCE = randomBytes(3).toString("hex");
+
+// One file per uid, because the first user to write creates it, so another user's appends would fail. Created 0600
+// (mode applies on creation only), because /dev/shm is world-readable and rows carry session ids and cwds.
+const LOG_PATH = process.env.CLAUDE_BRIDGE_USAGE_TRACE
+	?? `/dev/shm/bridge-trace${process.getuid ? `-${process.getuid()}` : ""}.log`;
+
+/** Arrays longer than this go in as their length, because a session's per-message digests and uuids grow with the
+ *  session (about 100 bytes a message, every turn) and the run keeps them in full. */
+const LOG_ARRAY_ITEMS = 16;
+
+/** A log row never throws: losing one is better than failing the provider call it describes. */
+function logRow(type: string, fields: Record<string, unknown>): void {
+	const short = Object.fromEntries(Object.entries(fields).map(([k, v]) =>
+		[k, Array.isArray(v) && LOG_ARRAY_ITEMS < v.length ? { length: v.length } : v]));
+	const line = `${JSON.stringify({ at: new Date().toISOString(), instance: INSTANCE, type, ...short })}\n`;
+	try { appendFileSync(LOG_PATH, line, { mode: 0o600 }); }
+	catch (error) { debug(`trace log: append failed:`, error); }
+}
+
+/** Ids count per process across module instances, as the run does, so they stay unique with or without a run. */
+const IDS_KEY = Symbol.for("claude-bridge:traceIds");
+function nextId(kind: string): string {
+	const g = globalThis as Record<symbol, unknown>;
+	const n = ((g[IDS_KEY] as number | undefined) ?? 0) + 1;
+	g[IDS_KEY] = n;
+	return `${kind}-${INSTANCE}-${n}`;
+}
+
+/** Role and block shapes of a message, enough to see what changed without logging its text. */
+export function messageShape(message: { role: string; content?: unknown } | undefined): unknown {
+	if (!message) return null;
+	const content = Array.isArray(message.content)
+		? message.content.map((b: any) =>
+			`${b.type}:${(b.text ?? b.thinking ?? b.data ?? JSON.stringify(b.arguments ?? "")).length}`
+			+ (b.type === "thinking" ? `:sig${(b.thinkingSignature ?? "").length}` : "") + (b.id ? `:${b.id}` : ""))
+		: typeof message.content === "string" ? `string:${message.content.length}` : typeof message.content;
+	return { role: message.role, content, provider: (message as any).provider ?? null };
+}
+
+/** Characters of a provider call's inputs as pi passed them: the prompt, the tool definitions as JSON, and the
+ *  messages' text, thinking and tool calls (name and JSON arguments), with images counted apart, because their
+ *  tokens don't follow characters. Logged so that a usage row can be set against what pi sent. */
+export function inputChars(context: Context): { prompt: number; tools: number; messages: number; images: number } {
+	let messages = 0, images = 0;
+	for (const m of context.messages) {
+		const content = (m as { content?: unknown }).content;
+		if (typeof content === "string") messages += content.length;
+		else if (Array.isArray(content)) {
+			for (const b of content as any[]) {
+				if (b.type === "image") images++;
+				else if (b.type === "toolCall") messages += b.name.length + JSON.stringify(b.arguments ?? {}).length;
+				else messages += (b.text ?? b.thinking ?? "").length;
+			}
+		}
+	}
+	return {
+		prompt: context.systemPrompt?.length ?? 0, tools: context.tools ? JSON.stringify(context.tools).length : 0,
+		messages, images,
+	};
+}
 
 let notify: (message: string) => void = (message) => console.error(message);
 
@@ -91,7 +158,6 @@ function startRun(root: string): TraceRun {
 		maxRunBytes: Number(process.env.CLAUDE_BRIDGE_TRACE_MAX_RUN_BYTES ?? 2 * 1024 * 1024 * 1024),
 		artifactBytes: 0,
 		seq: 0,
-		ids: 0,
 		incomplete: null,
 		signals: new WeakMap(),
 		manifest: {},
@@ -166,10 +232,9 @@ function write(r: TraceRun, type: string, fields: Record<string, unknown>, stric
 	}
 }
 
-/** A new id for a provider call, query or side call; undefined when disabled. */
-export function traceId(kind: string): string | undefined {
-	const r = run();
-	return r ? `${kind}-${INSTANCE}-${++r.ids}` : undefined;
+/** A new id for a provider call, query or side call; always, because the log links its rows by it too. */
+export function traceId(kind: string): string {
+	return nextId(kind);
 }
 
 /** A stable id for an abort signal, so ownership is recorded without the object. */
@@ -177,12 +242,13 @@ export function traceSignalId(signal: AbortSignal | undefined): string | undefin
 	const r = run();
 	if (!r || !signal) return undefined;
 	let id = r.signals.get(signal);
-	if (!id) r.signals.set(signal, id = `signal-${INSTANCE}-${++r.ids}`);
+	if (!id) r.signals.set(signal, id = nextId("signal"));
 	return id;
 }
 
 /** Record after a query started: never throws for recorder I/O. */
 export function traceEvent(type: string, fields: Record<string, unknown>): void {
+	logRow(type, fields);
 	const r = run();
 	if (r) write(r, type, fields, false);
 }
@@ -190,6 +256,7 @@ export function traceEvent(type: string, fields: Record<string, unknown>): void 
 /** Record before a query starts or a session file is replaced: throws if the
  *  trace cannot be written, so the operation never happens unrecorded. */
 export function traceStrict(type: string, fields: Record<string, unknown>): void {
+	logRow(type, fields);
 	const r = run();
 	if (r) write(r, type, fields, true);
 }
@@ -200,7 +267,7 @@ export function traceAssertReady(): void {
 	if (r?.incomplete) throw new Error(`Claude bridge cache trace is incomplete: ${r.incomplete}`);
 }
 
-/** Record a query about to start and route its child's API traffic through the
+/** Record a query about to start (the log row leaves `digests` out) and route its child's API traffic through the
  *  capture proxy under /q/<queryId>. Returns `env` untouched when disabled.
  *  `digests` values are recorded as digests, and in raw mode also kept as
  *  artifacts (so a query can be reproduced with them); only when enabled. */
@@ -209,9 +276,10 @@ export function traceQueryStart<E extends Record<string, string | undefined>>(
 	fields: Record<string, unknown> & { digests?: Record<string, unknown> },
 	env: E,
 ): E {
+	const { digests, ...rest } = fields;
+	logRow("query-start", { queryId, ...rest });
 	const r = run();
 	if (!r || !queryId) return env;
-	const { digests, ...rest } = fields;
 	const hashed = digests && Object.fromEntries(Object.entries(digests).map(([k, v]) => [k, v === undefined ? null : digest(v)]));
 	let kept: Record<string, unknown> | undefined;
 	try {
@@ -346,7 +414,7 @@ function snapshot(r: TraceRun, fields: { ccSession: string; cwd: string; mirrorC
 	const companion = jsonl.slice(0, -".jsonl".length);
 	if (!r.raw) return { ...fields, jsonl, recorded: false, bytes: existsSync(jsonl) ? statSync(jsonl).size : null };
 
-	const snapshotId = `snap-${INSTANCE}-${++r.ids}`;
+	const snapshotId = nextId("snap");
 	const dir = join(r.dir, "snapshots", snapshotId);
 	const files: Array<{ path: string; bytes: number; sha256: string }> = [];
 	const rejected: Array<{ path: string; reason: string }> = [];
