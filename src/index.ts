@@ -36,7 +36,7 @@ import { forgetSessionCwd, rememberSessionCwd, rememberSummarySession, sessionCw
 import { ensureMinCacheWrite, updateUsage, type SdkUsage } from "./usage.js";
 import { rateLimitResponse } from "./rate-limit.js";
 import {
-	BRIDGE_VERSION, inputChars, messageShape, packageVersion, setTraceNotifier, traceAssertReady, traceEvent, traceId,
+	BRIDGE_VERSION, inputChars, logId, messageShape, packageVersion, setTraceNotifier, traceAssertReady, traceEvent,
 	traceInput, traceQueryStart, traceSignalId, traceSnapshot, traceStrict,
 } from "./cache-trace.js";
 import { DEBUG, debug, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
@@ -520,7 +520,7 @@ async function runIsolatedSummary(
 	let sdkQuery: ReturnType<typeof query> | undefined;
 	let childProcess: QueryProcess | undefined;
 	let wasAborted = false;
-	const traceQueryId = traceId("summary");
+	const traceQueryId = logId("summary");
 	const onAbort = () => {
 		wasAborted = true;
 		void sdkQuery?.interrupt().catch(() => {});
@@ -2152,7 +2152,7 @@ function dropParkedQuery(c: QueryContext): void {
 function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	// pi hands providers a transcript (prompt/tools folded into system messages) — fold it
 	// back out to the prompt/tools fields every syncSharedSession call below assumes (issue #106).
-	const traceCallId = traceId("call");
+	const traceCallId = logId("call");
 	const sourceContext = context;
 	context = toBridgeContext(context);
 	traceInput(traceCallId, sourceContext, context, model, options);
@@ -2333,7 +2333,7 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		await waitForSessionWriter(sessionStateFor(queryCtx.piSessionId)?.ccSessionId, options?.signal);
 		if (queryCtx.discarded) return;
 
-		const traceQueryId = queryCtx.traceQueryId = traceId("query");
+		const traceQueryId = queryCtx.traceQueryId = logId("query");
 
 		const cwd = sessionCwdFor(options?.sessionId);
 		// cliModel is the actual id sent to Claude Code (may carry [1m]); model.id is the

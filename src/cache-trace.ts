@@ -232,9 +232,14 @@ function write(r: TraceRun, type: string, fields: Record<string, unknown>, stric
 	}
 }
 
-/** A new id for a provider call, query or side call; always, because the log links its rows by it too. */
-export function traceId(kind: string): string {
-	return nextId(kind);
+/** A new id for a provider call, query or side call; undefined when disabled. */
+export function traceId(kind: string): string | undefined {
+	return run() ? nextId(kind) : undefined;
+}
+
+/** traceId's id, or without a run one for the always-on log alone, which links its rows by it. */
+export function logId(kind: string): string {
+	return traceId(kind) ?? nextId(kind);
 }
 
 /** A stable id for an abort signal, so ownership is recorded without the object. */

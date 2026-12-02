@@ -24,7 +24,8 @@ export class QueryProcess {
 	spawn = (options: SpawnOptions): SpawnedProcess => {
 		if (this.closed || this.started) throw new Error("Query process spawned after close or more than once");
 		const child = spawn(options.command, options.args, {
-			cwd: options.cwd, env: options.env, signal: options.signal,
+			// names the bridge's Claude Code processes, over the SDK's "sdk-ts"
+			cwd: options.cwd, env: { ...options.env, CLAUDE_CODE_ENTRYPOINT: "pi-claude-bridge" }, signal: options.signal,
 			stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
 		});
 		// Only a returned child can close; a synchronous spawn failure leaves none.
