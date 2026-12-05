@@ -28,7 +28,7 @@ import { compareHistory, copyRecording, importHistory, LiveRecording, type Recor
 import { deleteSessionState, loadSessionState, saveSessionState } from "./session-store.js";
 import { newAssistantOutput, QueryContext, type AssistantStep } from "./query-state.js";
 import { makePromptStream, userMessage, type PromptStream } from "./prompt-stream.js";
-import { claudeCodeSettings, globalConfigPath, loadConfig, type Config } from "./config.js";
+import { claudeCodeSettings, globalConfigPath, loadConfig, piCompactAgSettings, type Config } from "./config.js";
 import { collectCarriedAttachments } from "./attachments.js";
 import { createToolServer } from "./mcp-server.js";
 import { nonSystemMessages, toBridgeContext } from "./transcript.js";
@@ -159,6 +159,10 @@ const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 // MODELS is buildModels(getModels("anthropic")) — projection kept in models.js.
 const MODELS = buildModels(getModels("anthropic"));
 let providerSettings: NonNullable<Config["provider"]> = {};
+// Under pi-compact-ag (see piCompactAgSettings) the plan-usage warnings are dropped, because its overlay and footer
+// show the 5-hour usage and the 7-day one against the week's progress, whereas the warning ignores that progress
+// (80% used an hour before the reset) and repeats on every fresh query, as its 5%-step dedupe is per query.
+let piCompactAg = false;
 let longContextSettings: LongContextSettings = { plan: "pro", longContextExtraUsage: false };
 
 // --- Session persistence ---
@@ -1950,7 +1954,7 @@ async function consumeQuery(
 				// Back under the threshold (window reset) — re-arm the warning dedupe.
 				queryCtx.lastRateLimitWarnStep = null;
 				queryCtx.lastRateLimitWarnThreshold = undefined;
-			} else if (info?.status === "allowed_warning") {
+			} else if (info?.status === "allowed_warning" && !piCompactAg) {
 				// utilization is a fraction (0..1); allowed_warning fires once it crosses surpassedThreshold.
 				const percent = Math.round((info.utilization ?? 0) * 100);
 				// The SDK emits one event per request, so only re-notify when the level
@@ -2732,6 +2736,7 @@ export default function (pi: ExtensionAPI) {
 	debug(`bridge: version=${BRIDGE_VERSION} sdk=${packageVersion("@anthropic-ai/claude-agent-sdk")} pi=${PI_VERSION}`);
 	debug("loadConfig:", JSON.stringify(config));
 	providerSettings = config.provider ?? {};
+	piCompactAg = piCompactAgSettings();
 	// Opus 4.6 and Sonnet 4.6 need these settings to know if they're eligible for 1M context
 	// Validate at the boundary: a non-array here would throw inside every
 	// claudeCodeModelId call and brick the extension at activation.

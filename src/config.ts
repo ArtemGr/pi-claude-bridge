@@ -57,6 +57,14 @@ export function globalConfigPath(): string {
 	return join(getAgentDir(), "claude-bridge.json");
 }
 
+/** Whether pi-compact-ag's settings are present (`compaction.idleSeconds` in the global settings.json, its key, which
+ *  pi has none such of, seeded by `make pi-compact-ag`), as pi-context-paging gates its changes on. Read from the
+ *  global file only, like claude-bridge.json, so a cloned repo can't flip it. */
+export function piCompactAgSettings(): boolean {
+	const settings = tryParseJson(join(getAgentDir(), "settings.json")) as { compaction?: { idleSeconds?: unknown } };
+	return settings.compaction?.idleSeconds !== undefined;
+}
+
 export function loadConfig(): Config {
 	const global = tryParseJson(globalConfigPath());
 	const preset = global.provider?.systemPromptPreset as unknown;
