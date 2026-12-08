@@ -17,7 +17,9 @@ import { constants as zlibConstants, createZstdCompress, type ZstdCompress } fro
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
 import { NARRATION_HOLD_CHARS, isNarrationBlock } from "./narration.js";
 import { QueryProcess } from "./query-process.js";
-import { readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession } from "./session-transcript.js";
+import {
+	dropFalseToolRetractions, readTranscript, recordedToolResults, resolveRecordingCut, savePrefixSession,
+} from "./session-transcript.js";
 import { debugLogPath, diagLogPath } from "./log-paths.js";
 import { applyLongContext, buildModels, claudeCodeModelId, extraUsageByChoice, type LongContextSettings } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
@@ -2399,6 +2401,9 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// armed rewrite — a sibling pi session's stays armed for its own queries.
 		if (piSessionId && !compactFork) historyRewrittenBySession.delete(piSessionId);
 		const { sessionId: resumeSessionId, inlinePromptUuid } = syncResult;
+		// The file Claude Code loads: its writer has exited (waitForSessionWriter above), or this sync wrote it.
+		const served = new Set(customToolNameToSdk.values());
+		if (resumeSessionId) dropFalseToolRetractions({ ccSessionId: resumeSessionId, cwd }, served);
 		const recording = queryCtx.recording = new LiveRecording(syncResult.recorded, nonSystemMessages(context.messages));
 
 		// Guard: empty prompt means the last context message isn't a user message.

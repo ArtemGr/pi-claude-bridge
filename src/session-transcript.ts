@@ -1,10 +1,12 @@
 // CC's loader recovers parallel siblings by API message id and tool-use id,
 // not just parentUuid (2.1.308: bDt -> Zuo). Keep the physical prefix, including
-// siblings, snapshots and attachments; bridge changes always mint a fresh file.
+// siblings, snapshots and attachments; bridge changes always mint a fresh file
+// (dropFalseToolRetractions only removes Claude Code's false reminders in place).
 import { getSessionPath, parseJsonl, type JsonlRecord, type Session, type ToolResultBlock } from "cc-session-io";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Message as PiMessage } from "@earendil-works/pi-ai";
+import { traceStrict } from "./cache-trace.js";
 import { sanitizeToolId } from "./convert.js";
 import { digestMessage } from "./message-digests.js";
 import { validateRecording, type Recording, type SessionState } from "./session-sync.js";
@@ -111,4 +113,58 @@ export function savePrefixSession(session: Session, prefix: readonly JsonlRecord
 	mkdirSync(dirname(session.jsonlPath), { recursive: true });
 	writeFileSync(session.jsonlPath, [...kept, ...suffix].map((record) => JSON.stringify(record) + "\n").join(""), { flag: "wx" });
 	return kept.length + suffix.length;
+}
+
+type Retraction = { name?: unknown; cause?: unknown };
+
+/** A deferred_tools_delta that only retracts tools this query serves, as "not_configured". Its other arrays are
+ * Claude Code's own bookkeeping of which tools are loaded, so a record carrying any of them is not one. */
+function isFalseRetraction(record: Record<string, unknown>, served: ReadonlySet<string>): boolean {
+	const attachment = record.attachment as Record<string, unknown> | undefined;
+	if (record.type !== "attachment" || typeof record.uuid !== "string") return false;
+	if (attachment?.type !== "deferred_tools_delta") return false;
+	const retracted = attachment.retractedTools;
+	if (!Array.isArray(retracted) || !retracted.length) return false;
+	if (!retracted.every((t: Retraction) => t?.cause === "not_configured" && served.has(t.name as string))) return false;
+	return Object.entries(attachment)
+		.every(([key, value]) => key === "retractedTools" || !Array.isArray(value) || !value.length);
+}
+
+/** Claude Code resumes an interrupted turn (the inline-prompt path, #274) on startup, before the SDK MCP server
+ * serving pi's tools connects, so that turn's deferred_tools_delta retracts every served tool as "not_configured"
+ * ("MCP server removed from the configuration ... do not call these tools"), while the API request still carries
+ * the tools. The model obeys, and every later turn resumed from the transcript would too, so we drop such records
+ * before Claude Code loads the file and re-parent their children. A tool pi no longer serves stays retracted.
+ * The file is rewritten only when a record is dropped. Returns the number of dropped records. */
+export function dropFalseToolRetractions(
+	state: Pick<SessionState, "ccSessionId" | "cwd">, served: ReadonlySet<string>,
+): number {
+	const path = getSessionPath(state.ccSessionId, state.cwd, process.env.CLAUDE_CONFIG_DIR);
+	const text = readFileSync(path, "utf8");
+	if (!text.includes('"deferred_tools_delta"')) return 0;
+	// The last element is "" after a terminating newline, or an append a crash cut short: kept as it is.
+	const lines = text.split("\n");
+	const parentOf = new Map<string, string | null>();
+	const kept: string[] = [];
+	lines.forEach((line, index) => {
+		const record = index < lines.length - 1 && line.includes('"deferred_tools_delta"') ? JSON.parse(line) : undefined;
+		if (record && isFalseRetraction(record, served)) parentOf.set(record.uuid, record.parentUuid ?? null);
+		else kept.push(line);
+	});
+	if (!parentOf.size) return 0;
+	const ancestor = (uuid: string | null): string | null =>
+		uuid !== null && parentOf.has(uuid) ? ancestor(parentOf.get(uuid)!) : uuid;
+	const dropped = [...parentOf.keys()];
+	const relinked = kept.map((line, index) => {
+		if (index === kept.length - 1 || !dropped.some((uuid) => line.includes(uuid))) return line;
+		const record = JSON.parse(line);
+		// last-prompt's leafUuid names the branch Claude Code resumes (#297).
+		for (const key of ["parentUuid", "leafUuid"]) if (parentOf.has(record[key])) record[key] = ancestor(record[key]);
+		return JSON.stringify(record);
+	});
+	traceStrict("false-retractions-dropped", { ccSession: state.ccSessionId, dropped: dropped.length });
+	const tmp = `${path}.${process.pid}.tmp`;
+	writeFileSync(tmp, relinked.join("\n"), { mode: statSync(path).mode & 0o777, flag: "wx" });
+	renameSync(tmp, path);
+	return dropped.length;
 }
