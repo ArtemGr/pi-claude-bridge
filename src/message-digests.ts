@@ -174,6 +174,6 @@ export function digestMessage(message: PiMessage): string {
 }
 
 /** Return one stable digest per pi conversation message. */
-export function digestMessages(messages: PiMessage[]): string[] {
+export function digestMessages(messages: readonly PiMessage[]): string[] {
 	return messages.map(digestMessage);
 }
