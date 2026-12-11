@@ -771,8 +771,11 @@ function syncSharedSession(
 	let row = piSessionId == null ? 0 : !state ? (priors.length ? 2 : 1) : state.model !== modelId || promptChanged ? 3
 		: cwdChanged ? 5
 		: compared.equal && !state.dirtyTail ? 4 : !compared.cutCount ? 5 : compared.cutCount === priors.length ? 6 : 7;
-	const lastPrior = inlinePrompt === undefined ? undefined : [...priors].reverse().find((m) => m.role !== "assistant" || m.content.length > 0);
-	const mayInline = lastPrior !== undefined && lastPrior.role !== "assistant";
+	// convertPiMessages ends a stopped reply (stopReason "aborted"), even an empty one, on Claude Code's interrupt
+	// marker, a user record, so the prompt after it is inlined like one after any other user record.
+	const lastPrior = inlinePrompt === undefined ? undefined
+		: [...priors].reverse().find((m) => m.role !== "assistant" || m.content.length > 0 || m.stopReason === "aborted");
+	const mayInline = lastPrior !== undefined && (lastPrior.role !== "assistant" || lastPrior.stopReason === "aborted");
 	// An inline prompt needs a fresh file: reuse may include a later CC reply,
 	// and a fork's resumeSessionAt suppresses interrupted-prompt resume (#274).
 	const writeInlinePrefix = mayInline && (row === 4 || row === 6);
@@ -2366,8 +2369,11 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// synthetic "No response requested." assistant reply. Write the prompt into
 		// the transcript instead and let the bundled CC resume it (#274). An
 		// alternate binary keeps the stdin path; it may not support this contract.
+		// Under pi-compact-ag a custom binary writes the prompt into the transcript too, because on stdin CC adds a
+		// fake "No response requested." reply, which misleads the model on every later turn. A binary that can't
+		// resume from the transcript would hang instead; we take that risk.
 		const prompt = promptBlocks ?? promptText;
-		const inlinePrompt = !claudeExecutable && prompt && canResumeInline(prompt) ? prompt : undefined;
+		const inlinePrompt = (!claudeExecutable || piCompactAg) && prompt && canResumeInline(prompt) ? prompt : undefined;
 		let syncResult: SyncResult;
 		if (compactFork) {
 			// Cached compaction fork (F11 / /compact from pi-compact-ag): fork the live CC session

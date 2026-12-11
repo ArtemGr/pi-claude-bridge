@@ -91,6 +91,11 @@ function nonEmptyToolResultContent(
 	return msg.isError ? "Command failed with no output" : `(${mapPiToolNameToSdk(msg.toolName, customToolNameToSdk)} completed with no output)`;
 }
 
+/** Claude Code's own interrupt markers: it writes one as a user record after a turn the user stopped, and on
+ *  resume reads a trailing one as a deliberate stop, not as a turn to continue (CC 2.1.321). */
+const INTERRUPTED = "[Request interrupted by user]";
+const INTERRUPTED_FOR_TOOL_USE = "[Request interrupted by user for tool use]";
+
 /** Convert pi message array to Anthropic API format. `recorded` replaces a tool
  * result, by pi tool call id, with the block Claude Code recorded for it. */
 export function convertPiMessages(
@@ -129,6 +134,8 @@ export function convertPiMessages(
 			}
 		} else if (msg.role === "assistant") {
 			const content = Array.isArray(msg.content) ? msg.content : [];
+			// pi records a reply the user stopped (Esc) with stopReason "aborted".
+			const aborted = msg.stopReason === "aborted";
 			const blocks = [];
 			for (const block of content) {
 				if (block.type === "text" && block.text) {
@@ -153,7 +160,7 @@ export function convertPiMessages(
 					blocks.push({ type: "tool_use", id: sanitizeToolId(block.id, sanitizedIds), name: toolName, input: block.arguments ?? {} });
 				}
 			}
-			// A turn the user aborted before anything streamed carries no content at
+			// A turn that ended before anything streamed carries no content at
 			// all. Standing a placeholder in its place invents a reply the assistant
 			// never made, and because it lands early in the prefix it costs the whole
 			// downstream prompt cache every time the session is rebuilt. Drop it:
@@ -168,14 +175,30 @@ export function convertPiMessages(
 			// R_Y. repairToolPairing consumes both pending ids at the first one, stubs
 			// Y there and drops the real R_Y as unmatched, destroying the parallel
 			// result this merge exists to preserve. unit-import.mjs pins the shape.
-			if (!content.length) continue;
+			if (!content.length && !aborted) continue;
 			// Blocks were present but every one was filtered — content really was
 			// dropped here, so keep the slot and say so. Empty content is rejected by
 			// the API, and dropping the message would break tool pairing.
-			if (!blocks.length) blocks.push({ type: "text", text: "[incompatible content omitted]" });
-			turnResults = null;
-			turnAssistantIdx = anthropicMessages.length;
-			append({ role: "assistant", content: blocks } as SessionMessage, piIndex);
+			if (!blocks.length && !aborted) blocks.push({ type: "text", text: "[incompatible content omitted]" });
+			if (blocks.length) {
+				turnResults = null;
+				turnAssistantIdx = anthropicMessages.length;
+				append({ role: "assistant", content: blocks } as SessionMessage, piIndex);
+			}
+			// A stopped reply ends the way Claude Code writes it live: what survived of it
+			// (unsigned thinking does not), a result for each call it made, since pi runs
+			// no tool of an aborted reply, then the marker. Without these, the reply
+			// read as "[incompatible content omitted]" and its calls as "[no tool result
+			// recorded]", which tell Claude nothing about the stop.
+			if (aborted) {
+				const stopped = content.flatMap((b) => b.type === "toolCall" ? [sanitizeToolId(b.id, sanitizedIds)] : []);
+				if (stopped.length) {
+					turnResults = { role: "user", content: stopped.map((id) =>
+						({ type: "tool_result", tool_use_id: id, content: INTERRUPTED_FOR_TOOL_USE, is_error: true })) };
+					append(turnResults as unknown as SessionMessage, piIndex);
+				}
+				append({ role: "user", content: stopped.length ? INTERRUPTED_FOR_TOOL_USE : INTERRUPTED }, piIndex);
+			}
 		} else if (msg.role === "toolResult") {
 			// Pi records one message per tool result, and repairToolPairing only
 			// pairs results that share the user message directly after their
