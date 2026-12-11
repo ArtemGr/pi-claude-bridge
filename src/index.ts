@@ -2482,6 +2482,15 @@ function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: Sim
 		// the server up front fixed that in a probe on CC 2.1.321:
 		// --mcp-config '{"mcpServers":{"custom-tools":{"type":"sdk","name":"custom-tools"}}}'
 		if (inlinePromptUuid) extraArgs["await-initialize"] = null;
+		// --await-initialize keeps pi's tools in the request, but CC (2.1.321) still writes a deferred_tools_delta that
+		// retracts each of them as "not_configured" ("do not call these tools"), which the model obeys: CC gives that
+		// cause to a tool whose server is missing from its server list, while a pending server's tools are only
+		// "reconnecting" and stay. The SDK passes an SDK server through initialize, not --mcp-config, so we declare ours
+		// here too, without its instance, to list it from CC's start (test_pi_compact_ag.py step 12 checks this).
+		if (inlinePromptUuid && mcpServers?.[MCP_SERVER_NAME]) {
+			const declared = { [MCP_SERVER_NAME]: { type: "sdk", name: MCP_SERVER_NAME } };
+			extraArgs["mcp-config"] = JSON.stringify({ mcpServers: declared });
+		}
 		// Opus 4.7 defaults thinking.display to "omitted" (empty thinking text in stream).
 		// Force summarized so thinking_delta events arrive. See anthropics/claude-agent-sdk-python#830.
 		if (effort) extraArgs["thinking-display"] = "summarized";
