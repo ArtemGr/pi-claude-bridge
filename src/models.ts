@@ -1,6 +1,6 @@
 // Model selection + display-order policy for the model picker. The picker is
 // driven by pi-ai's anthropic catalog: models appear (and disappear) with it.
-// The one exception is GATED_MODELS, for access-gated ids pi-ai leaves out.
+// The one exception is CLONED_MODELS, for ids pi-ai's built-in catalog leaves out.
 // Extracted from index.ts so tests can import without activating the extension.
 
 const TWO_HUNDRED_K_CONTEXT = 200_000;
@@ -17,21 +17,26 @@ function isDatedAlias(id: string): boolean {
 // it, and pi falls back to a provider's first model when it has no default.
 const FAMILY_ORDER = ["fable", "opus", "sonnet", "haiku", "mythos"];
 
-// Access-gated models pi-ai's catalog leaves out. Anthropic serves Claude Mythos
-// only to approved programs, so pi-ai doesn't list it and the picker would never
-// show it. Each one is cloned from the Fable release it shipped beside, which
-// shares its context window, max output, thinking levels and input types
-// (measured, diag/CONTEXT-SIZE.md). Requests fail on accounts without access.
+// Models pi-ai's built-in catalog leaves out, each cloned from a sibling that
+// shares its context window, max output, thinking levels and input types.
+// - Access-gated: Anthropic serves Claude Mythos only to approved programs, so
+//   pi-ai doesn't list it and the picker would never show it. Each one is cloned
+//   from the Fable release it shipped beside (measured, diag/CONTEXT-SIZE.md).
+//   Requests fail on accounts without access.
+// - Newer than pi: pi-ai lists Opus and Sonnet 5.6 from 1.11.0 on, with the same
+//   fields as their 5.5 siblings, so older pi builds get them cloned from 5.5.
 // If pi-ai ever lists one, its own entry wins.
-const GATED_MODELS: Record<string, { from: string; name: string }> = {
+const CLONED_MODELS: Record<string, { from: string; name: string }> = {
 	"claude-mythos-5-2": { from: "claude-fable-5-2", name: "Claude Mythos 5.2" },
 	"claude-mythos-5-1": { from: "claude-fable-5-1", name: "Claude Mythos 5.1" },
+	"claude-opus-5-6": { from: "claude-opus-5-5", name: "Claude Opus 5.6" },
+	"claude-sonnet-5-6": { from: "claude-sonnet-5-5", name: "Claude Sonnet 5.6" },
 };
 
-function withGatedModels<T extends { id: string; [key: string]: any }>(piAiModels: T[]): T[] {
+function withClonedModels<T extends { id: string; [key: string]: any }>(piAiModels: T[]): T[] {
 	const listed = new Set(piAiModels.map((m) => m.id));
 	const added: T[] = [];
-	for (const [id, { from, name }] of Object.entries(GATED_MODELS)) {
+	for (const [id, { from, name }] of Object.entries(CLONED_MODELS)) {
 		const sibling = piAiModels.find((m) => m.id === from);
 		if (listed.has(id) || !sibling) continue;
 		added.push({ ...sibling, id, name });
@@ -49,7 +54,7 @@ function versionRank(id: string): { family: string; tuple: [number, number] } {
 }
 
 export function buildModels<T extends { id: string; [key: string]: any }>(piAiModels: T[]) {
-	return withGatedModels(piAiModels)
+	return withClonedModels(piAiModels)
 		.filter((m) => typeof m.id === "string" && !isDatedAlias(m.id))
 		.sort((a, b) => {
 			const fa = FAMILY_ORDER.indexOf(versionRank(a.id).family);
@@ -98,6 +103,7 @@ type ClaudeCodeRuntimeModel = {
 //   requests, or pi's status bar and compaction threshold misreport.
 // [1m] ids that serve 1M on every plan (sonnet-5-5 measured on Pro with and
 // without Extra Usage; opus-5-5, fable-5-2, mythos-5-1 and mythos-5-2 on Max).
+// Opus and Sonnet 5.6 measured on Max and on Pro (Extra Usage off) with the bridge child environment (#334).
 // A new model serves 200K until someone measures it (diag/context-size.mjs) and
 // adds it here. Known exception unrelated to long context: fable-5 is not included
 // with Pro account without Extra Usage.
@@ -107,11 +113,13 @@ const MEASURED_ONE_M = new Set([
 	"claude-fable-5",
 	"claude-fable-5-1",
 	"claude-fable-5-2",
+	"claude-opus-5-6",
 	"claude-opus-5-5",
 	"claude-opus-5",
 	"claude-opus-4-8",
 	"claude-opus-4-7",
   "claude-sonnet-5",
+	"claude-sonnet-5-6",
 	"claude-sonnet-5-5",
 	"claude-haiku-5-5",
 ]);
