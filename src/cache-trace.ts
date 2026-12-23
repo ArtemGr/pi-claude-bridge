@@ -4,11 +4,11 @@
 // quota-capped plan window leaves too few turns to rerun with env flags. It holds routing, sync decisions, usage
 // and the query lifecycle, without digests or artifacts.
 //
-//   CLAUDE_BRIDGE_USAGE_TRACE=<file>  the log (default /dev/shm/bridge-trace-<uid>.log)
+//   CLAUDE_BRIDGE_USAGE_TRACE=<file>  the log (default /dev/shm/pi-<uid>/bridge-trace.log)
 //
 // Opt-in, the run below records more, with no effect unless the environment asks for it:
 //
-//   CLAUDE_BRIDGE_TRACE_DIR=<dir>    record to <dir>/run-<time>-<pid>/
+//   CLAUDE_BRIDGE_TRACE_DIR=<dir>    record to <dir>/run-<time>-<pid>/ (e.g. /dev/shm/pi-<uid>/bridge-trace)
 //   CLAUDE_BRIDGE_TRACE_RAW=1        also keep the provider inputs themselves as
 //                                    artifacts (conversation content: owner-only files)
 //   CLAUDE_BRIDGE_TRACE_PROXY=<url>  send each Claude Code child's API traffic to
@@ -35,6 +35,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFile
 import { createRequire } from "node:module";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensurePiShm, SHM_BRIDGE_TRACE_LOG } from "../../pi-compact-ag/shm.js";
 import { debug } from "./debug.js";
 
 interface TraceRun {
@@ -56,10 +57,9 @@ const RUN_KEY = Symbol.for("claude-bridge:cacheTrace");
 /** Which module instance wrote a record. */
 const INSTANCE = randomBytes(3).toString("hex");
 
-// One file per uid, because the first user to write creates it, so another user's appends would fail. Created 0600
-// (mode applies on creation only), because /dev/shm is world-readable and rows carry session ids and cwds.
-const LOG_PATH = process.env.CLAUDE_BRIDGE_USAGE_TRACE
-	?? `/dev/shm/bridge-trace${process.getuid ? `-${process.getuid()}` : ""}.log`;
+// Lives under the per-uid 0700 /dev/shm/pi-<uid>/ folder (mode 0600 on creation), rotated and pruned by an
+// outside garbage collector (see shm.ts).
+const LOG_PATH = process.env.CLAUDE_BRIDGE_USAGE_TRACE ?? SHM_BRIDGE_TRACE_LOG;
 
 /** Arrays longer than this go in as their length, because a session's per-message digests and uuids grow with the
  *  session (about 100 bytes a message, every turn) and the run keeps them in full. */
@@ -70,8 +70,10 @@ function logRow(type: string, fields: Record<string, unknown>): void {
 	const short = Object.fromEntries(Object.entries(fields).map(([k, v]) =>
 		[k, Array.isArray(v) && LOG_ARRAY_ITEMS < v.length ? { length: v.length } : v]));
 	const line = `${JSON.stringify({ at: new Date().toISOString(), instance: INSTANCE, type, ...short })}\n`;
-	try { appendFileSync(LOG_PATH, line, { mode: 0o600 }); }
-	catch (error) { debug(`trace log: append failed:`, error); }
+	try {
+		if (!process.env.CLAUDE_BRIDGE_USAGE_TRACE) ensurePiShm();
+		appendFileSync(LOG_PATH, line, { mode: 0o600 });
+	} catch (error) { debug(`trace log: append failed:`, error); }
 }
 
 /** Ids count per process across module instances, as the run does, so they stay unique with or without a run. */
