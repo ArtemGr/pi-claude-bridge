@@ -111,6 +111,13 @@ export function resolveCut(records: readonly RecordEntry[], uuid: string | null)
 	return { uuid: resolved, index: end };
 }
 
+/** The ids of a record's tool calls, or of the calls its results answer. */
+function toolIds(record: RecordEntry, type: "tool_use" | "tool_result"): string[] {
+	const content = (record as { message?: { content?: unknown } }).message?.content;
+	if (!Array.isArray(content)) return [];
+	return content.filter((b) => b?.type === type).map((b) => type === "tool_use" ? b.id : b.tool_use_id);
+}
+
 /** Live result/replay order can differ from disk order. Retain all anchors
  * of the logical prefix, not just the last slot's own UUID. Undefined when the
  * cut would name a record CC drops on load: the caller must rebuild. */
@@ -123,8 +130,16 @@ export function resolveRecordingCut(records: readonly RecordEntry[], recorded: R
 	const retained = recorded.uuids.slice(0, count - 1).filter((uuid): uuid is string => uuid !== null);
 	const cutIndex = findBoundary(records, recorded.uuids[count - 1]);
 	if (cutIndex < 0) return undefined;
-	const index = Math.max(cutIndex, ...retained.map((uuid) => findBoundary(records, uuid)));
+	let index = Math.max(cutIndex, ...retained.map((uuid) => findBoundary(records, uuid)));
 	if (hidden(records[index])) return undefined;
+	// Claude Code answers some calls itself (its own tools, names we don't serve), so pi holds no anchor for their
+	// results. When such a result comes after pi's in a batch, the next record links to it and not to pi's, so we
+	// keep it in the cut.
+	const open = new Set(records.slice(0, index + 1).flatMap((r) => toolIds(r, "tool_use")));
+	for (const r of records.slice(0, index + 1)) for (const id of toolIds(r, "tool_result")) open.delete(id);
+	for (let i = index + 1; i < records.length; i++) {
+		if (toolIds(records[i], "tool_result").some((id) => open.has(id))) index = i;
+	}
 	const cut = resolveCut(records, records[index].uuid!);
 	// A later anchor absent from the file (a torn final append) cannot be inside the cut.
 	for (const uuid of recorded.uuids.slice(count)) {

@@ -28,6 +28,8 @@ const ui = { notify: (text, level) => { if (level === "warning") warnings.push(t
 /** The tool calls of each model response to come, in order: { name, json }. A response with none, or past the end, ends the turn. */
 let plan = [];
 let requests = 0;
+/** Called when a "stall" of `plan` is reached: that request is never answered, so its reply can be stopped. */
+let stalled = () => {};
 // A prompt starting "again" gets a text answer; anything else the next response of `plan`.
 const server = createServer(async (request, response) => {
 	const chunks = [];
@@ -40,6 +42,7 @@ const server = createServer(async (request, response) => {
 	bodies.push(JSON.stringify(body.messages));
 	const n = ++requests;
 	const calls = JSON.stringify(body.messages.findLast((m) => m.role === "user")).includes("again") ? [] : plan.shift() ?? [];
+	if (calls === "stall") { stalled(); return; }
 	const event = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
 	const block = (index, content_block, delta) => [
 		event("content_block_start", { index, content_block }),
@@ -94,8 +97,8 @@ function session(sid, settings, responses) {
 	/** One provider call. Its events are read only once it ended, the way pi's
 	 *  JSON mode reads a queue it fell behind on: each toolcall_start has to still
 	 *  index a tool call in the final message. */
-	const call = async () => {
-		const stream = provider.streamSimple(model, { messages: history, tools }, { sessionId: sid });
+	const call = async (signal) => {
+		const stream = provider.streamSimple(model, { messages: history, tools }, { sessionId: sid, signal });
 		const message = await settle(stream.result());
 		for await (const event of stream) {
 			if (event.type === "toolcall_start") toJsonEvent({ type: "message_update", assistantMessageEvent: event, message: event.partial });
@@ -166,6 +169,24 @@ it("a served name in the wrong case never reaches pi, and the retry under the ex
 	assert.equal((await s.call()).stopReason, "stop");
 	assert.ok((await s.nextPrompt()).includes(s.resultText), "pi's result for Shout is missing from the next request");
 });
+
+for (const names of [["Shout", "shout"], ["shout", "Shout"]]) {
+	it(`a reply stopped after a batch of ${names.join(" + ")} does not break the next prompt`, { timeout: 60_000 }, async () => {
+		const s = session(`pi-mixed-${names[0]}`, {}, [names.map((name) => ({ name })), "stall"]);
+		const first = await s.call();
+		assert.deepEqual(first.content.filter((b) => b.type === "toolCall").map((b) => b.name), ["Shout"]);
+		s.returnResults(first);
+		const stop = new AbortController();
+		const reached = new Promise((resolve) => { stalled = resolve; });
+		const reply = s.call(stop.signal);
+		await reached;
+		stop.abort();
+		assert.equal((await reply).stopReason, "aborted");
+		const body = await s.nextPrompt();
+		assert.ok(body.includes(s.resultText), "pi's result is missing from the next request");
+		assert.ok(body.includes("No such tool available"), "Claude Code's own result is missing from the next request");
+	});
+}
 
 /** The hook cases: pi ran probe, so the next request holds pi's result, not CC's rejection. */
 async function assertNextRequestHasPiResult(s) {
